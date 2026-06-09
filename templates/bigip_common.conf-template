@@ -1,0 +1,537 @@
+ltm data-group internal dstPortToLinkidDG {
+    records {
+        3128 { data __link_id__ }
+        4024 { data __link_id__ }
+        4025 { data __link_id__ }
+        4026 { data __link_id__ }
+        4027 { data __link_id__ }
+        4028 { data __link_id__ }
+        4029 { data __link_id__ }
+        7025 { data __link_id__ }
+        8025 { data all }
+    }
+    type string
+}
+
+ltm data-group internal linkIdToDstPort {
+  records {
+    any { data 8080 }
+    __link_id__ { data 6025,7025,8025 }
+  }
+  type string
+}
+
+ltm data-group internal mapPortToIPport {
+    records {
+        6025 { data "www.jessnet.net|80" }
+        __link_id__-7025 { data "www.jessnet.net|80" }
+        __link_id__-8025 { data "www.duckduckgo.com|80" }
+        __link_id__-7025 { data "www.bing.com|80" }
+        __link_id__-8025 { data "www.google.com|80" }
+    }
+    type string
+}
+
+ltm data-group internal globalHostAllowDG {
+    records {
+        codecloud.web.att.com { }
+        www.att.net { }
+        www.f5.com { }
+        smtp.jessnet.net { }
+    }
+    type string
+}
+
+ltm data-group internal linkIDhostsDG {
+    records {
+        __link_id__ { data www1.jessnet.net,www.att.com,smtp.it.att.com,www.google.com,www.duckduckgo.com }
+    }
+    type string
+}
+
+
+ltm rule /Common/bastion_procs {
+proc dns_lookup {destName key} {
+  # If it is an FQDN, do a DNS lookup for the IP address
+  set recordsTable "$destName-$key"
+  set recordsTTL   "$destName-$key-ttl"
+
+  if { $static::drop_tables == 1 } {
+    table delete -subtable $recordsTable -all
+    table delete $recordsTTL
+  }
+
+  #log local0. "(DEBUG) recordsTable: $recordsTable ([table keys -subtable $recordsTable -count]), recordsTTL: $recordsTTL ([table timeout -remaining $recordsTTL])"
+  if { [table keys -subtable $recordsTable -count] == 0 || [table timeout -remaining $recordsTTL] < 10 } {
+    #log local0. "(DEBUG) Performing DNS lookup"
+
+    set result [RESOLVER::name_lookup "/Common/proxyDNSresolver-retry" $destName a]
+
+    # Set TTL value for table lifetime
+    set ttl [lindex [lindex [DNSMSG::section $result answer] 0] 1]
+    if { $ttl < $static::binary_min_ttl } {
+      set ttl $static::binary_min_ttl
+    }
+    elseif { $ttl > $static::binary_max_ttl } {
+      set ttl $static::binary_max_ttl
+    }
+    #log local0. "(DEBUG) TTL: $ttl"
+
+    #log local0. "(DEBUG) Initial response: [lindex [DNSMSG::section $result answer] 0]"
+    if { [lindex [DNSMSG::section $result answer] 0] != "" } {
+      # Add A records to $records list and add to subtable
+      foreach rr [DNSMSG::section $result answer] {
+        if { [DNSMSG::record $rr type] == "A" } {
+          table set -subtable $recordsTable [DNSMSG::record $rr rdata] 1 $ttl $ttl
+        }
+      }
+    }
+    else {
+      set result [RESOLVER::name_lookup "/Common/proxyDNSresolver-retry" $destName any]
+      # See if this is an MX record or not
+      if { [DNSMSG::record [lindex [DNSMSG::section $result answer] 0] type] == "MX" } {
+        #log local0. "(DEBUG) Found record type: MX"
+        # Create a list of hosts to lookup
+        foreach rr [DNSMSG::section $result answer] {
+          lappend mx_records "[lindex [DNSMSG::record $rr rdata] 1] [lindex [DNSMSG::record $rr rdata] 0]"
+        }
+        # Sort MX records by MX priority
+        set name_records [lsort -index 1 $mx_records]
+        #log local0. "(DEBUG) Name records: $name_records"
+      }
+      else {
+        # Create a list of hosts to lookup
+        foreach rr [DNSMSG::section $result answer] {
+          lappend name_records "[DNSMSG::record $rr rdata]"
+        }
+      }
+      # We have the names, now lookup the addresses and add them to $records
+      foreach rr $name_records {
+        set newhost [lindex $rr 0]
+        #log local0. "(DEBUG) newhost: $newhost"
+        set result [RESOLVER::name_lookup "/Common/proxyDNSresolver-retry" $newhost a]
+        set answer [DNSMSG::section $result answer]
+        foreach record $answer {
+          #log local0. "(DEBUG) newhost: $newhost, record: [DNSMSG::record $record rdata], type: [DNSMSG::record $record type]"
+          if { [DNSMSG::record $record type] eq "A" } {
+            set rdata [DNSMSG::record $record rdata]
+            table set -subtable $recordsTable [DNSMSG::record $record rdata] 0 $ttl $ttl
+          }
+          else {
+            log local0. "Skipping record type '[DNSMSG::record $record type]' ([DNSMSG::record $record rdata])"
+          }
+        }
+      }
+    }
+    if { [table keys -subtable $recordsTable -count] == 0 } {
+      log local0. "No DNS records for $destName (Link ID: $LINKID1)"
+      reject
+      set rejected 1
+      return
+    }
+    else {
+      # Create our freshness key
+      table set $recordsTTL $ttl $ttl $ttl
+    }
+  }
+}
+}
+
+ltm rule /Common/bastionIRule-vpce {
+priority 500
+when RULE_INIT {
+  set static::binary_min_ttl 30
+  set static::binary_max_ttl 300
+  set static::drop_tables 1
+  set static::binaryDEBUG 0
+}
+
+when CLIENT_DATA {
+  if { $static::binaryDEBUG } { log local0. "CLIENT_DATA (500)" }
+
+  set ttl       $static::binary_min_ttl
+  set status    "unknown"
+  set reason    "default"
+  set ipVer     1
+  set ips       ""
+  set destName  ""
+  set destPort  ""
+
+  #log local0. "priority 400 client_accepted, tcp local port is [TCP::local_port]"
+  # Create a variable called key which has the destination TCP port. This will serve as the lookup key into the datagroup.
+  set key [TCP::local_port]
+
+  # Create a variable called vpce_key which is a combination of the vpce ID and the destination port
+  set vpce_key "$LINKID1-$key"
+
+  # Attempt to lookup the destination using the $vpce_key first
+  set destination [class match -value $vpce_key equals mapPortToIPport]
+
+  # If the vpce_key doesn't find a match, use the destination port as the key
+  if { $destination eq "" } {
+    set destination [class match -value $key equals mapPortToIPport]
+  }
+
+  # Check permission if still unknown
+  if { $status == "unknown" } {
+    if { [info exists LINKID1] } {
+      set portList [class match -value $LINKID1 equals linkIdToDstPort]
+      set idlist [class match -value $key equals dstPortToLinkidDG]
+      if { $portList contains $key } {
+        set status "allow"
+        set reason "Allowed by link-id port list"
+      } elseif { $idlist contains $LINKID1 } {
+        set status "allow"
+        set reason "Allowed by port link-id list"
+      } elseif { $idlist eq "all" } {
+        set status "allow"
+        set reason "Port $key is globally allowed"
+      } else {
+        set status "reject"
+        set reason "LINKID $LINKID1 is not allowed to connect to Port [TCP::local_port]"
+      }
+    } else {
+      set status "reject"
+      set reason "No LinkID in request"
+    }
+  }
+
+  # The BIG-IP datagroup does not have an entry for this port
+  if { $destination eq "" } {
+    if { $static::binaryDEBUG } { log local0. "Destination is empty, setting status to 'reject'" }
+    set status "reject"
+    set reason "Datagroup mapPortToIPport did not have an entry for key: '$vpce_key' or '$key'"
+    reject
+  } else {
+    # Break apart the field in the datagroup that has the destination. The delimiter is a vertical bar"
+    set destName [getfield $destination "|" 1]
+    set destPort [getfield $destination "|" 2]
+
+    # Determine whether the destination is a FQDN or IP address
+    set ipVer "[catch {IP::addr $destName mask 255.255.255.255} ]"
+
+    #If the destination is an IP address, send it directly
+    if { [info exists ipVer] && $ipVer == 0 } {
+      if { $static::binaryDEBUG } { log local0. "Destination is an IP address, skipping name lookup (node: $destName $destPort)" }
+      set ips $destName
+    } elseif { $destName ne "" } {
+      set recordsTable "$destName-$key"
+      set recordsTTL   "$destName-$key-ttl"
+      call bastion_procs::dns_lookup $destName $key
+
+      # Create sorted list to use an entry that hasn't already been used (if possible)
+      set records {}
+      foreach addr [table keys -notouch -subtable $recordsTable] {
+        lappend records "$addr [table timeout -subtable $recordsTable -remaining $addr]"
+      }
+      # Sort list by key timeout
+      set sorted [lsort -index 1 $records]
+
+      # Select first entry in list
+      set ips [lindex [lindex $sorted 0] 0]
+    }
+
+    # Forward the connection to the server on the correct port
+    if { $static::binaryDEBUG } { log local0. "node $ips $destPort" }
+    node $ips $destPort
+  }
+
+  if { $status eq "reject" } {
+    log local0. "F5-REJECT LinkID: $LINKID1, DestHost: $destName, srcIP: $v2_sourceAddress, initialDstPort: $key, finalDst: $ips, finalPort: $destPort, Reason: $reason"
+    reject
+    return
+  } else {
+    log local0. "F5-ALLOW LinkID: $LINKID1, DestHost: $destName, srcIP: $v2_sourceAddress, initialDstPort: $key, finalDst: $ips, finalPort: $destPort Reason: $reason"
+    if { $static::binaryDEBUG } { log local0. "node $ips $destPort" }
+    node $ips $destPort
+    TCP::release
+  }
+}
+
+when SERVER_CONNECTED {
+  # Don't retry if the client an IP address was provided rather than an FQDN
+  if { $static::binaryDEBUG } {
+    log local0. "F5-CONNECTED LinkID: $LINKID1, srcIP: $v2_sourceAddress, initialDstPort: $key, finalDst: $destName - $ips, finalPort: $destPort"
+  }
+  if { $ipVer == 0 } {
+    if { $static::binaryDEBUG } { log local0. "(DEBUG) Destination is an IP address - not retrying" }
+  }
+    return
+  # reset the key timeout value so it appears at the bottom of the sorted list
+  if { $static::binaryDEBUG } {log local0. "(DEBUG) Updating timeout for $ips" }
+  table incr -subtable $recordsTable $ips
+}
+
+when LB_FAILED {
+  log local0. "LB_FAILED (Link ID: $LINKID1, Host: $ips, Port key: $key)"
+  # Don't retry if the client an IP address was provided rather than an FQDN
+  if { $ipVer == 0 } {
+    log local0. "LB_FAILED ($LINKID1) Failed to connect to $ips, not retrying"
+    return
+  }
+
+  # Remove the unresponsive address from the subtable
+  log local0. "Server: $ips unresponsive - removing from records list (Link ID: $LINKID1)"
+  table delete -subtable $recordsTable $ips
+
+  # Select next entry in list
+  set records {}
+  foreach addr [table keys -notouch -subtable $recordsTable] {
+    lappend records "$addr [table timeout -subtable $recordsTable -remaining $addr]"
+  }
+
+  if { [llength $records] != 0 } {
+    #set sorted [lsort -index $records 1]
+    foreach pair [lsort -index 1 $records] {
+      set addr [lindex $pair 0]
+      if { $static::binaryDEBUG } { log local0. "(DEBUG) Found Host: $addr" }
+      if { [table lookup -notouch -subtable $recordsTable $addr] != "" } {
+        if { $static::binaryDEBUG } { log local0. "(DEBUG) Using Host: $addr" }
+        set ips $addr
+        break
+      }
+    }
+  }
+  else {
+    log local0. "Link ID: $LINKID1 - No hosts available for $destName"
+  }
+
+  log local0. "Trying IP: (LinkID: $LINKID1) Host: $ips:$destPort"
+  #log local0. "node $ips $destPort"
+  LB::reselect node $ips $destPort
+}
+}
+
+ltm rule /Common/hostIDCheck-retry {
+when RULE_INIT {
+  set static::proxy_min_ttl 30
+  set static::proxy_max_ttl 300
+  set static::drop_tables 0
+}
+
+when HTTP_PROXY_REQUEST priority 500 {
+  #log local0. "(HTTP_PROXY_REQUEST priority 500)"
+  set rejected    0
+  set proxyhost [HTTP::host]
+  if { $proxyhost == "" || $proxyhost ends_with ":3128" } {
+    set proxyhost [HTTP::uri]
+  }
+  if { $proxyhost == "" } {
+    log "proxyhost not populated: ($proxyhost)"
+  }
+  set fqdn [getfield $proxyhost ":" 1]
+  set port [getfield $proxyhost ":" 2]
+  if { $port == "" } {
+    set port 80
+  }
+  #log local0. "Destination: $fqdn:$port"
+
+  if { [class match $fqdn ends_with globalHostAllowDG] } {
+    log local0. "F5-ALLOW: LinkID: $LINKID1, $fqdn globally allowed"
+    return
+  }
+
+  if { [info exists LINKID1] } {
+    set hostlist [class match -value $LINKID1 equals linkIDhostsDG ]
+    if { $hostlist eq "all"} { return }
+
+    set hostarray [split $hostlist ","]
+    #log local0. "F5-DEBUG LinkID $LINKID1 allowed to list \[$hostarray\]"
+    #Check to see if host is in the allowed list for the LinkID
+    if { [lsearch $hostarray $fqdn] > -1 } {
+      log local0. "F5-ALLOW  LinkID: $LINKID1, srcIP: $v2_sourceAddress allowed to connect to $fqdn"
+      return
+    } else {
+      HTTP::respond 403 content " Error Code: 402 -- F5-REJECT LinkID: $LINKID1, srcIP: $v2_sourceAddress blocked to $fqdn \r \n"
+      log local0. "F5-REJECT LinkID: $LINKID1, srcIP: $v2_sourceAddress blocked to $fqdn"
+      reject
+      set rejected 1
+    }
+  } else {
+    log local0. "F5-REJECT No link ID found while connecting to $fqdn"
+    HTTP::respond 403 content " Error Code: 403 -- F5-REJECT No Link ID found \r \n"
+    reject
+    set rejected 1
+  }
+}
+
+when HTTP_PROXY_REQUEST priority 800 {
+  #log local0. "HTTP_PROXY_REQUEST priority 800"
+
+  if { $rejected == 1 } {
+    #log local0. "Connection rejected, returning (link: $LINKID1 -> $fqdn)"
+    return
+  }
+  # Determine whether the destination is a FQDN or IP address
+  set ver "[catch {IP::addr $fqdn mask 255.255.255.255} ]"
+
+  if { $ver eq 0 } {
+    set ips $fqdn
+    set name ""
+  }
+  else {
+    set name $fqdn
+  }
+  set recordsTable "$name-$LINKID1"
+  set recordsTTL "$name-$LINKID1-ttl"
+
+  if { $static::drop_tables == 1 } {
+    table delete -subtable $recordsTable -all
+    table delete $recordsTTL
+  }
+
+  # Only perform DNS lookup if destination is an FQDN
+  if { $ver != 0 } {
+
+    if { [set tcount [table keys -subtable $recordsTable -count]] eq "" } { set tcount 0 }
+    if { [set ttlrec [table lookup $recordsTTL]] eq "" } { set ttlrec 0 } 
+    if { [set ttltimeout [table timeout -remaining $recordsTTL]] eq "" }  { set ttltimeout 0 }
+    if { $tcount == 0 || $ttlrec < 10 || $ttltimeout < 10 } {
+      #log local0. "(DEBUG) Performing DNS lookup"
+
+      # No subtable for this name exists, look it up
+      set result [RESOLVER::name_lookup "/Common/proxyDNSresolver-retry" $name a]
+
+      if { [lindex [DNSMSG::section $result answer] 0] != "" } {
+        # Set TTL value for table lifetime
+        set ttl [lindex [lindex [DNSMSG::section $result answer] 0] 1]
+        if { $ttl < $static::proxy_min_ttl } {
+          set ttl $static::proxy_min_ttl
+        }
+        elseif { $ttl > $static::proxy_max_ttl } {
+          set ttl $static::proxy_max_ttl
+        }
+
+        foreach rr [DNSMSG::section $result answer] {
+          if { [DNSMSG::record $rr type] == "A" } {
+            table set -subtable $recordsTable [DNSMSG::record $rr rdata] 1 $ttl $ttl
+          }
+        }
+      }
+      else {
+        set result [RESOLVER::name_lookup "/Common/proxyDNSresolver-retry" $name any]
+        log local0. "$name additional records: [DNSMSG::section $result additional]"
+
+        foreach rr [DNSMSG::section $result answer] {
+          if { [DNSMSG::record $rr type] == "MX" } {
+            set newhost [lindex [DNSMSG::record $rr rdata] 1]
+          }
+          else {
+            set newhost [DNSMSG::record $rr rdata]
+            log local0. "newhost: $newhost"
+          }
+          set result [RESOLVER::name_lookup "/Common/proxyDNSresolver-retry" $newhost a]
+          set answer [DNSMSG::section $result answer]
+
+          foreach record $answer {
+            if { [DNSMSG::record $record type] == "A" } {
+              set rdata [DNSMSG::record $record rdata]
+              table set -subtable $recordsTable $rdata 0 $ttl $ttl
+            }
+            else {
+              log local0. "Skipping record type '[DNSMSG::record $record type]' ([DNSMSG::record $record rdata])"
+            }
+
+          }
+        }
+      }
+
+      if { [table keys -subtable $recordsTable -count] == 0 } {
+        log local0. "No DNS records for $name (Link ID: $LINKID1)"
+        reject
+        set rejected 1
+        return
+      }
+      else {
+        # Create our freshness key
+        # This sets the value of the table, the timeout, and the lifetime all to the TTL value
+        # table set <name> <value> <timeout> <lifetime>
+        table set $recordsTTL $ttl $ttl $ttl
+      }
+    }
+  }
+
+  set records {}
+  foreach addr [table keys -notouch -subtable $recordsTable] {
+    lappend records "$addr [table lookup -subtable $recordsTable $addr]"
+  }
+  # Sort list by key timeout
+  set sorted [lsort -index 1 $records]
+
+  # Select first entry in list
+  set ips [lindex [lindex $sorted 0] 0]
+
+  #log local0. "(DEBUG) Selected address: $ips"
+  #log local0. "(DEBUG) All records: [join $sorted ", "] "
+
+  if { [HTTP::query] != "" } {
+    set uri "[HTTP::path]?[HTTP::query]"
+  }
+  else {
+    set uri "[HTTP::path]"
+  }
+
+  #log local0. "HTTP::uri $ips:$port$uri"
+  HTTP::uri "$ips:$port$uri"
+  virtual webproxyForwarder $ips $port
+}
+
+when SERVER_CONNECTED {
+  #log local0. "SERVER_CONNECTED"
+  if { $ver == 0 } {
+    return
+  }
+
+  # reset the key timeout value so it appears at the bottom of the sorted list
+  # log local0. "(DEBUG) Updating timeout for $ips"
+  table incr -subtable $recordsTable $ips
+}
+
+when LB_FAILED {
+  # Don't retry if the client an IP address was provided rather than an FQDN
+  if { $ver == 0 } {
+    log local0. "LB_FAILED: LinkID: $LINKID1 Connection to $ips failed, not retrying"
+    return
+  }
+
+  if {[table keys -subtable $recordsTable -count] eq "" || [table keys -subtable $recordsTable -count] < 2 } {
+    log local0. "LB_FAILED: LinkID: $LINKID1 Connection to $fqdn-$ips failed, not retrying"
+    table set $recordsTTL 0
+    return
+  }
+
+  log local0. "LB_FAILED (Link ID: $LINKID1, Host: $fqdn-$ips)"
+
+  # Remove the unresponsive address from the subtable
+  log local0. "Server: $fqdn-$ips unresponsive - removing from records list (Link ID: $LINKID1)"
+  table delete -subtable $recordsTable $ips
+
+  # Select next entry in list
+  set records {}
+  foreach addr [table keys -notouch -subtable $recordsTable] {
+    lappend records "$addr [table lookup -subtable $recordsTable $addr]"
+  }
+
+  if { [llength $records] != 0 } {
+    #set sorted [lsort -index $records 1]
+    foreach pair [lsort -index 1 $records] {
+      set addr [lindex $pair 0]
+      log local0. "(DEBUG) Found Host: $addr"
+      if { [table lookup -notouch -subtable $recordsTable $addr] != "" } {
+        log local0. "(DEBUG) Using Host: $addr"
+        set ips $addr
+        break
+      }
+    }
+  }
+  else {
+    log local0. "Link ID: $LINKID1 - No hosts available for $name"
+  }
+
+  log local0. "(DEBUG) Retrying with new host: $ips:$port$uri"
+  HTTP::uri "$ips:$port$uri"
+  virtual webproxyForwarder $ips $port
+  LB::reselect
+}
+}
+

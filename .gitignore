@@ -1,0 +1,6 @@
+*.swp
+secrets.json
+terraform.tfstate.*
+.git
+.terraform
+.terraform.lock.hcl

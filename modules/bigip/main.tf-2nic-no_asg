@@ -1,0 +1,59 @@
+# Create BIG-IP(s)
+
+# Create bigip instance
+resource "aws_instance" "bigip" {
+  count                       = var.bigip.count
+  key_name                    = var.f5_common.key
+  ami                         = var.bigip.ami
+  instance_type               = var.bigip.instance_type
+  subnet_id                   = var.mgmt_subnet.id
+  availability_zone           = var.f5_common.zone
+  associate_public_ip_address = true
+  vpc_security_group_ids      = [ var.mgmt_sg_id ]
+  user_data_base64            = base64gzip(local_file.ltm_cloud_init[count.index].content)
+  iam_instance_profile        = var.instance_profile.name
+
+  root_block_device {
+    volume_type               = var.bigip.volume_type
+    volume_size               = var.bigip.volume_size
+    encrypted                 = var.bigip.volume_encrypted
+  }
+
+  tags = {
+    Name                      = format("${var.bigip.prefix}%02d", count.index+1)
+    hostname                  = format("${var.bigip.prefix}%02d.%s", count.index+1, var.bigip.domain)
+    owner                     = var.f5_common.owner
+  }
+
+  # update local hosts file
+  provisioner "local-exec" {
+    command                   = "${path.root}/scripts/update_hosts.bash ${self.tags.Name} ${self.public_ip}"
+  }
+}
+
+# create data-plane interface
+resource "aws_network_interface" "data_plane" {
+  count                       = var.bigip.count
+  description                 = format("${var.bigip.prefix}%02d_data_nic", count.index+1)
+  subnet_id                   = var.data_subnet.id
+  #private_ips_count           = var.bigip.data_ip_count
+  ipv4_prefix_count           = var.bigip.ip4_prefix_count
+  security_groups             = [ var.data_sg_id ]
+
+  tags = {
+    Name                      = format("${var.bigip.prefix}%02d_data", count.index+1)
+    Owner                     = var.f5_common.owner
+    f5_cloud_failover_label   = "CFE"
+    f5_cloud_failover_nic_map = "dataplane"
+  }
+}
+
+# Attach interface as a separate operation
+resource "aws_network_interface_attachment" "data_plane" {
+  count                       = var.bigip.count
+  instance_id                 = aws_instance.bigip.*.id[count.index]
+  network_interface_id        = aws_network_interface.data_plane.*.id[count.index]
+  device_index                = 1
+}
+
+

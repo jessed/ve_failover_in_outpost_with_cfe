@@ -1,0 +1,9 @@
+variable outpost_id     {}
+variable outpost_cidr   {}
+variable outpost_rtb    {}
+variable server_id      {}
+variable server_cidr    {}
+variable server_rtb     {}
+variable client_id      {}
+variable client_cidr    {}
+variable client_rtb     {}

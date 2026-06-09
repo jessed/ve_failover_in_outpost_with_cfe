@@ -1,0 +1,29 @@
+{
+  "schemaVersion": "1.7.0",
+  "class": "Device",
+  "async": true,
+  "label": "Onboard BIG-IP",
+  "Common": {
+    "class": "Tenant",
+    "system": {
+      "class": "System",
+      "hostname": "__HOSTNAME__",
+      "preserveOrigDhcpRoutes": true
+    },
+    "myProvisioning": { "class": "Provision", "ltm": "nominal"  },
+    "dbVars": {
+      "class":                                          "DbVariables",
+      "ui.advisory.enabled":                            true,
+      "ui.advisory.color":                              "green",
+      "ui.advisory.text":                               "__HOSTNAME__",
+      "config.allow.rfc3927":                           "enable",
+      "log.tcpdump.level":                              "error",
+      "setup.run":                                      false,
+      "tm.tcpsegmentationoffload":                      "disable",
+      "tmm.tcl.rule.node.allow_loopback_addresses":     true,
+      "tmm.tcl.rule.connect.allow_loopback_addresses":  true,
+      "failover.selinuxallowscripts":                   "enable"
+    },
+    "myNtp": { "class": "NTP", "servers": [ "169.254.169.123" ], "timezone": "America/Los_Angeles" },
+    "myDns": { "class": "DNS", "nameServers": [ "168.63.129.16" ], "search": [ "compute.internal" ]},
+    "default": { "class": "Route", "gw": "${data_gateway}", "network": "default", "mtu": 1500 }

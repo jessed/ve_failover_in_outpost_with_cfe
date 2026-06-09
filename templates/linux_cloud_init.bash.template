@@ -1,0 +1,115 @@
+#! /bin/bash
+
+## 
+## Begin
+##
+workDir='${work_dir}'
+logFile='${log_file}'
+user_name='${user_name}'
+LOG_FILE=$workDir/$logFile
+data_ip='${data_ip}'
+
+
+metadataUrl="http://169.254.169.254/latest/meta-data"
+data_nets="10.210.10.0 10.220.10.0"
+
+
+mkdir $workDir
+ln -s $workDir /home/$user_name
+cp $0 $workDir/cloud_init.bash
+
+# Update packages
+apt-get update
+apt-get -qq upgrade
+apt-get -qq autoremove
+
+PKGS='jq iputils-ping vim net-tools tcpdump dnsutils nginx netcat iperf3 build-essential'
+
+DEBIAN_FRONTEND=noninteractive apt-get -qq install $PKGS > $workDir/apt.log 2>$LOG_FILE
+
+if [[ ! -e $LOG_FILE ]]; then touch $LOG_FILE; exec &>>$LOG_FILE; fi
+exec 1>$LOG_FILE 2>&1
+
+# Retrieve auth token to access any files located in an ACR
+#tokenHdr="-HMetadata:true"
+#tokenUrl="http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://storage.azure.com/"
+#storageToken=$(curl -0s $tokenHdr $tokenUrl | jq -r ".access_token")
+#acrHdr01="x-ms-version: 2017-11-09"
+#acrHdr02="Authorization: Bearer $storageToken"
+
+#test -d /etc/sysconfig/network-scripts && { ln -s /etc/sysconfig/network-scripts /home/azadmin/; }
+#test -d /etc/netplan                   && { ln -s /etc/netplan /home/azadmin/; }
+
+# Get data-plane IP address (ens6)
+ens6_mac=$(ip link show dev ens6 | awk '/link/ {print $2}')
+data_ip=$(curl $metadataUrl/network/interfaces/macs/$ens6_mac/local-ipv4s)
+data_subnet=$(curl $metadataUrl/network/interfaces/macs/$ens6_mac/subnet-ipv4-cidr-block)
+data_net=$(echo $data_subnet | awk -F '/' '{ print $1 }')
+data_cidr=$(echo $data_subnet | awk -F '/' '{ print $2 }')
+data_gtwy=$(echo $data_net | sed 's/\.0/.1/')
+
+
+## Create data interface netplan file
+cat <<EOF > /etc/netplan/60-data_nic.yaml
+network:
+  version: 2
+  ethernets:
+    ens6:
+      dhcp4: false
+      dhcp6: false
+      match:
+        macaddress: $ens6_mac
+      set-name:       ens6
+      addresses:      [ $data_ip/$data_cidr ]
+EOF
+
+# create route entries
+for n in $data_nets; do
+  if [[ $n =~ $data_net ]]; then continue; fi
+  cat <<EOF >> /etc/netplan/60-data_nic.yaml
+      routes:
+      - to:           $n/$data_cidr
+        via:          $data_gtwy
+EOF
+## / Create data interface netplan file
+
+netplan generate
+if (( $? == 0 )); then
+  netplan apply
+fi
+
+
+## test script
+script_file='nva_test.bash'
+script_b64='${test_script}'
+if [[ -n $script_b64 ]]; then
+  echo -n $script_b64 | base64 -d > $workDir/$script_file
+  chmod 755 $workDir/$script_file
+  ln -s $workDir/$script_file /home/$user_name/$script_file
+fi
+## /test script
+
+
+## nginx config
+nginx_file='nginx.conf'
+nginx_b64='${nginx_cfg}'
+if [[ -n $nginx_b64 ]]; then
+  echo -n $nginx_b64 | base64 -d > $workDir/$nginx_file
+  mv /etc/nginx/nginx.conf /etc/orig.nginx.conf
+  cp $workDir/$nginx_file /etc/nginx
+  systemctl reload nginx
+fi
+## /nginx config
+
+## Amazon SSM package
+#snap install amazon-ssm-agent
+#systemctl start amazon-ssm-agent
+## /Amazon SSM package
+
+
+## Final
+chown -R $user_name:$user_name $workDir
+## /Final
+
+
+# vim: set syntax=sh tabstop=2 expandtab:

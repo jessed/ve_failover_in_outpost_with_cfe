@@ -1,0 +1,44 @@
+#! /bin/bash
+
+protocol="http"
+#protocol="https"
+
+ple_ip='${ple_ip}'
+
+if [[ -n $1 ]]; then
+  host=$1
+else
+  echo "ERROR: No hostname provided"
+  echo "USAGE: $0 <hostname> [port]"
+  exit
+fi
+
+if [[ -n $2 ]]; then  port=$2
+else                  port=4024
+fi
+
+if [[ -n $3 ]]; then testNum=$3
+else                 testNum=1
+fi
+
+# explicit proxy, FQDN in URI
+if [[ $testNum == 1 ]]; then
+  echo curl -x $ple_ip:3128 $${protocol}://$${host}:$${port}
+  curl -x $ple_ip:3128 $${protocol}://$${host}:$${port}
+fi
+
+# explicit proxy, static Host header, fake host addr in URI
+if [[ $testNum == 2 ]]; then
+  echo curl -x $ple_ip:3128 -H "Host: $${host}:$${port}" $${protocol}://$${ple_ip}:$${port}
+  curl -x $ple_ip:3128 -H "Host: $${host}:$${port}" $${protocol}://$${ple_ip}:$${port}
+fi
+
+# no explicit-proxy, extract FQDN from URI
+if [[ $testNum == 3 ]]; then
+  echo curl -H "Host: $host" http://$${ple_ip}:$${port}
+  curl -H "Host: $host" http://$${ple_ip}:$${port}
+fi
+
+
+
+# vim: syntax=sh tabstop=2 tabstop=2 expandtab:

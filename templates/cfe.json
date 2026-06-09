@@ -1,0 +1,18 @@
+{
+  "class": "Cloud_Failover",
+  "environment": "aws",
+  "controls": { "class":"Controls", "logLevel": "silly" },
+  "externalStorage": {
+    "endpointDnsName": "${endpointDnsName}",
+    "scopingTags": { "f5_cloud_failover_label": "CFE" }
+  },
+  "failoverAddresses":  {
+    "enabled": true,
+    "scopingTags":  { "f5_cloud_failover_label": "CFE" },
+    "addressGroupDefinitions": [
+      { "type": "networkInterfaceAddress", "scopingAddress": "${ipv4_prefix}/28" },
+      { "type": "networkInterfaceAddress", "scopingAddress": "${snat_address}/32" }
+    ],
+    "requireScopingTags": true
+  }
+}

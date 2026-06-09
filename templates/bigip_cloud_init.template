@@ -1,0 +1,738 @@
+#!/bin/bash
+
+# BIG-IP ONBOARD SCRIPT
+# azurerm will copy this to /var/lib/waagent/CustomData and execute
+# source wait_bigip_ready* functions
+source /usr/lib/bigstart/bigip-ready-functions
+
+DEBUG=0
+
+### Static variables
+waitTime=2
+loopLimit=30
+health_check_vs='monitor_response'
+macs=(0)                # Bash array containing the MAC address for each data-plane interface
+addr=(0)                # Bash array containing the data-plane IP address(es)
+                        # data-values will start at '1' to match interface enumeration 
+ext_self_ip="0.0.0.0" # Will be updated to match the self-ip attached to the first (external) vlan
+do_status=0
+### /Static variables
+
+### Dynamic variables (populated by terraform)
+admin_user='${admin_user}'
+admin_password='${admin_password}'
+CREDS="${admin_user}:${admin_password}"
+cfg_dir='${CFG_DIR}'
+uai_mgmt_headers="$cfg_dir/uai_mgmt_headers.txt"
+s3_storage_headers="$cfg_dir/s3_storage_headers.txt"
+cloud_init_log=${cloud_init_log}
+rpms_dir="$cfg_dir/rpms"
+ssmURI="https://s3.amazonaws.com/ec2-downloads-windows/SSMAgent/latest/linux_amd64/amazon-ssm-agent.rpm"
+
+s3_bucket='${s3_bucket}'
+iam_role='${iam_role}'
+region='${aws_region}'
+
+use_cloud_storage='${use_cloud_storage}'
+use_cloud_config='${use_cloud_config}'
+ltm_cloud_config='${ltm_cloud_config}'
+
+# iApp packages
+declare -A iapps=(
+[do_pkg]='${DO_FN}'
+[cfe_pkg]='${CFE_FN}'
+[ts_pkg]='${TS_FN}'
+[as3_pkg]='${AS3_FN}'
+)
+
+# DO variables
+doUrl="mgmt/shared/declarative-onboarding"
+doInfoUrl="mgmt/shared/declarative-onboarding/info"
+doTaskUrl="mgmt/shared/declarative-onboarding/task"
+
+# AS3 variables
+as3Url="mgmt/shared/appsvcs/declare"
+as3InfoUrl="mgmt/shared/appsvcs/info"
+as3TaskUrl="mgmt/shared/appsvcs/task"
+
+# TS variables
+tsUrl="mgmt/shared/telemetry/declare"
+tsInfoUrl="mgmt/shared/telemetry/info"
+tsTaskUrl="mgmt/shared/telemetry/task"
+
+iAppInstallUrl="http://localhost:8100/mgmt/shared/iapp/package-management-tasks"
+metadataUrl="http://169.254.169.254/latest/meta-data"
+metadataEndpoint="$metadataUrl/iam/security-credentials/$iam_role"
+#metadataEndpoint="169.254.169.254/latest/meta-data/iam/security-credentials/$iam_role"
+
+do_config_b64='${DO_conf}'
+cfe_config_b64='${CFE_conf}'
+as3_config_b64='${AS3_conf}'
+ts_config_b64='${TS_conf}'
+
+do_cfg="$cfg_dir/do_cfg.json"
+cfe_cfg="$cfg_dir/cfe_cfg.json"
+ts_cfg="$cfg_dir/ts_cfg.json"
+as3_cfg="$cfg_dir/as3_cfg.json"
+ltm_cfg="$cfg_dir/ltm_cfg.conf"
+gui_port=""
+### /Dynamic variables
+
+###
+### Functions
+# logging function
+log() {
+  now=$(date +%T)
+  src=$1
+  msg=$2
+  echo "$now ($src): $msg"
+}
+
+# Wait up to five minutes for VE to become active
+# This is necessary following reprovisioning, and none of the wait_bigip_ready* functions actually wait for active
+wait_bigip_active() {
+  status_file=/var/prompt/ps1
+  for (( c=0; c < 60; c++ )); do
+    test -f $status_file && { ve_status=$(cat $status_file); }
+    if [[ $ve_status == "Active" ]]; then
+      log $${FUNCNAME[0]} "BIG-IP Active"
+      return
+    fi
+    sleep 5
+  done
+
+  # If we reach this point the system hasn't become active
+  log $${FUNCNAME[0]} "ERROR: BIG-IP has failed to become actie after five minutes"
+  log $${FUNCNAME[0]} "$status_file: $(cat $status_file)"
+}
+
+# Get storage access token and write storage access headers file
+get_storage_auth_tokens() {
+  # Get our storage access token and build authorization header
+  now=$(date +'%a, %d %b %Y %H:%M:%S %z')
+  access_key=$(curl -s $metadataEndpoint | jq -r '.AccessKeyId')
+  secret_key=$(curl -s $metadataEndpoint | jq -r '.SecretAccessKey')
+  token=$(curl -s $metadataEndpoint | jq -r '.Token')
+}
+
+## Update restjavad memory allocation
+update_restjavad_memory() {
+  log $${FUNCNAME[0]} "Updating restjavad memory allocation"
+  cmd="tmsh modify sys db provision.restjavad.extramb value 1024"
+
+  log $${FUNCNAME[0]} "$cmd"
+  $cmd
+  tmsh save sys config
+  restart_service restjavad
+}
+
+## Get Azure-assigned data-plane IP address from metadata
+get_self_ip() {
+  # Get data-plane NIC mac-address and hostname
+  # looping this because sometimes it is called too soon and the MAC isn't available
+  IP_HOSTNAME_FOUND=0
+  dataNicMacErr=0
+  dataNicMac="NONE"
+  nic_count=$(tmsh show net interface | grep -cE "^1.[1-9]")
+  log $${FUNCNAME[0]} "Found $nic_count data-plane interfaces"
+
+  # If this is a single-nic deployment, don't try to get self-ips for data-plane nics
+  if (( $nic_count == 0 )); then
+    log $${FUNCNAME[0]} "Single-NIC deployment detected"
+  else
+    log $${FUNCNAME[0]} "Getting data-plane MAC address(es)"
+    for (( n=1; $n <= $nic_count; n++ )); do
+      while (( $dataNicMacErr == 0 )); do
+        ((count++))
+        # Azure MAC
+        #dataNicMac=$(tmsh show net interface 1.$${n} all-properties | awk '/uninit/ { print toupper($3) }' | tr -d :)
+  
+        # AWS MAC
+        dataNicMac=$(tmsh show net interface 1.$${n} all-properties | awk '/uninit/ { print $3 }')
+  
+        # If the mac was found add it to the $macs array and move onto the next
+        if [[ -n $dataNicMac && ! $dataNicMac =~ "NONE" ]]; then
+          log $${FUNCNAME[0]} "Found MAC address: $dataNicMac"
+          macs+=($dataNicMac)
+          count=0
+          dataNicMac=""
+          break
+        fi
+        # If the mac is not found after the timeout set $dataNicMacErr to exit the loop
+        if (( $count > $loopLimit )); then
+          log $${FUNCNAME[0]} "Failed to find data nic mac address."
+          dataNicMacErr=1
+          break
+        fi
+        sleep $waitTime
+      done
+    done
+  fi
+
+  # Failure to get the NIC MAC is unrecoverable
+  if (( $dataNicMacErr == 1 )); then
+    log $${FUNCNAME[0]} "ERROR: Failed to get data-plane mac address"
+    tmsh show net interface all-properties >> $cfg_dir/$cloud_init_log
+    exit 1
+  fi
+
+  # If this is a single-nic deployment, ext_self_ip is the mgmt ip
+  if (( $nic_count == 0 )); then
+    ext_self_ip=$(tmsh list sys management-ip one-line | awk '{ print $3 }' | cut -d/ -f1)
+    return
+  fi
+  for (( n=1; $n <= $nic_count; n++ )); do
+    self_ip=""
+    dataNicMac=$${macs[$n]}
+    log $${FUNCNAME[0]} "Getting private IP address for MAC address: '$dataNicMac'"
+
+    for (( c=0; c < $loopLimit; c++ )); do
+      selfIpUrl="$metadataUrl/network/interfaces/macs/$dataNicMac"
+      log $${FUNCNAME[0]} "curl -s $selfIpUrl/local-ipv4s"
+      self_ip=$(curl -s $selfIpUrl/local-ipv4s)
+      netmask=$(curl -s $selfIpUrl/subnet-ipv4-cidr-block | cut -d/ -f2)
+
+      # If $self_ip is populated add it to the $addr arrary, reset it to "", and break the loop
+      if [[ -n $self_ip ]]; then
+        # Add addresses to the $addr array
+        log $${FUNCNAME[0]} "Adding address: $self_ip/$netmask"
+        addr+=("$self_ip/$netmask")
+        if (( $n == 1 )); then ext_self_ip=$self_ip; fi
+        self_ip=""
+        break
+      else
+        log $${FUNCNAME[0]} "Failed to retrieve self-ip for mac-address: $dataNicMac. Retrying..."
+        sleep $waitTime
+      fi
+    done
+  done
+}
+
+
+get_hostname() {
+  # Find the system hostname
+  computerName=$(curl -s $metadataUrl/hostname)
+  # Determine if the hostname includes the domain. If not, append the domain name.
+  if [[ $computerName == $(echo $computerName | cut -d. -f1) ]]; then
+    host="$computerName.$domain"
+  else
+    host=$computerName
+  fi
+
+  # Make sure the hostname, self-ip, and netmask have all been retrieved successfully
+  if [[ -n $host && -n $ext_self_ip && -n $netmask ]]; then
+    IP_HOSTNAME_FOUND=1
+    log $${FUNCNAME[0]} "Found hostname: $host, self_ip: $ext_self_ip, netmask: $netmask"
+  else
+    # Unrecoverable error in retrieving IP and host information - redeploying instance
+    log $${FUNCNAME[0]} "IP_HOSTNAME_FOUND == 0"
+    log $${FUNCNAME[0]} "Found hostname: $host, self_ip: $ext_self_ip, netmask: $netmask"
+    #redeploy_instance
+  fi
+}
+
+
+# Retrieve bigip.conf
+get_bigip_config() {
+  #location_pattern="^https?://"
+  if [[ ! $ltm_cloud_config =~ "^https?://" ]]; then
+    # file is not a URI; assuming s3 storage should be used
+    get_storage_auth_tokens
+
+    # Create headers and write to file
+    full_path="$s3_bucket/$ltm_cloud_config"
+    sign_string="GET\n\n\n$now\nx-amz-security-token:$token\n/$full_path"
+    signature=$(echo -en "$sign_string" | openssl sha1 -hmac "$secret_key" -binary | base64)
+    authorization="AWS $access_key:$signature"
+
+    echo -e "Date:$now\nx-amz-security-token:$token\nAuthorization:$authorization\n" > $s3_storage_headers
+    log $${FUNCNAME[0]} "Downloading LTM config file from: https://$s3_bucket.s3.$region.amazonaws.com/$ltm_cloud_config"
+    log $${FUNCNAME[0]} "curl -v -H \"\$(cat $s3_storage_headers)\" https://$s3_bucket.s3.$region.amazonaws.com/$ltm_cloud_config -o $ltm_cfg -w '%%{http_code}'"
+
+    for (( c=0; c < $loopLimit; c++ )); do
+      status=$(curl -v -H "$(cat $s3_storage_headers)" "https://$s3_bucket.s3.$region.amazonaws.com/$ltm_cloud_config" -o $ltm_cfg -w '%%{http_code}' 2>>$cfg_dir/s3_req_log.txt)
+      if (( $status == 200 )); then
+        log $${FUNCNAME[0]} "Initial bigip.conf retrieved successfully"
+        rm $s3_storage_headers        # remove storage of auth headers
+        rm $cfg_dir/s3_req_log.txt    # remove request error output
+        break
+      elif (( $status >= 400 && $status < 500 )); then
+        log $${FUNCNAME[0]} "ERROR: bigip.conf cannot be retrieved: status $status"
+        break
+      else
+        log $${FUNCNAME[0]} "Failed to retrieve initial bigip.conf (status: $status, attempt #: $c)"
+        sleep $waitTime
+      fi
+    done
+  else
+    # file is a URI; not using s3 storage
+    log $${FUNCNAME[0]} "URI detected, not using storage account"
+    log $${FUNCNAME[0]} "Retrieving bigip.conf from $ltm_cloud_config"
+    log $${FUNCNAME[0]} "curl -s $ltm_cloud_config -o $ltm_cfg"
+    curl -s $ltm_cloud_config -o $ltm_cfg
+  fi
+}
+
+
+### Download iAppLX packages
+get_iapp_pkgs() {
+  for pkg in $${!iapps[*]}; do
+    if [[ ! $pkg =~ "^https?://" ]]; then
+      # Using s3 storage
+      outFile="$rpms_dir/$${iapps[$pkg]}"
+      get_storage_auth_tokens
+
+      # Create headers and write to file
+      sign_string="GET\n\n\n$now\nx-amz-security-token:$token\n/$s3_bucket/$pkg"
+      signature=$(echo -en "$sign_string" | openssl sha1 -hmac "$secret_key" -binary | base64)
+      authorization="AWS $access_key:$signature"
+      echo -e "Date:$now\nx-amz-security-token:$token\nAuthorization:$authorization\n" > $s3_storage_headers
+
+      pkgPath="https://$s3_bucket.s3.$region.amazonaws.com/$pkg"
+      log $${FUNCNAME[0]} "Downloading $pkg from $pkgPath"
+      log $${FUNCNAME[0]} "curl -LsH \"\$(cat $s3_storage_headers)\" $pkgPath -o $outFile"
+      status=$(curl -LsH "$(cat $s3_storage_headers)" $pkgPath -o $outFile -w '%%{http_code}')
+      if (( $${status:-000} != 200 )); then
+        log $${FUNCNAME[0]} "ERROR: Failed to download '$pkg'"
+        rm $outFile
+      fi
+      # Not performing checksum comparison because files in s3 are pre-staged and assumed safe
+
+    else
+      # Not using s3 bucket
+      file=$(basename $${iapps[$pkg]})
+      if [[ -f $rpms_dir/$file ]]; then
+        log $${FUNCNAME[0]} "File $rpms_dir/$file already present - skipping download"
+        continue
+      fi
+      log $${FUNCNAME[0]} "Downloading: $file"
+      log $${FUNCNAME[0]} "curl -Ls $file -o $rpms_dir/$file"
+      status=$(curl -Ls $file -o $rpms_dir/$file -w '%%{http_code}')
+      if (( $${status:-000} == 200 )); then
+        curl -Ls $file.sha256 -o $rpms_dir/$file.sha256 
+      else
+        log $${FUNCNAME[0]} "ERROR: Failed to download '$file'"
+        rm $rpms_dir/$file
+      fi
+  
+      # Verify checksum of downloaded file 
+      shaCalc=$(shasum -a 256 $rpms_dir/$file | awk '{print $1}')
+      shaRead=$(cat $rpms_dir/$file.sha256 | awk '{print $1}')
+      if [[ $shaCalc != $shaRead ]]; then
+        log $${FUNCNAME[0]} "ERROR: Calculated checksum ($shaCalc) does not match downloaded checksum ($shaRead) for file $file"
+        #rm $rpms_dir/$file
+      else
+        log $${FUNCNAME[0]} "Checksums match for file $file"
+        rm $rpms_dir/$file.sha256 $rpms_dir/$file
+      fi
+    fi
+  done
+}
+
+
+# Create config files (json and conf) from base64
+mk_iapp_json() {
+  # Declarative Onboarding
+  if [[ -n $do_config_b64 ]]; then echo $do_config_b64 | base64 -d > $do_cfg; fi
+
+  # Cloud Failover Extension
+  if [[ -n $cfe_config_b64 ]]; then echo $cfe_config_b64 | base64 -d > $cfe_cfg; fi
+  
+  # Telemetry Streaming
+  if [[ -n $ts_config_b64 ]]; then echo $ts_config_b64 | base64 -d > $ts_cfg; fi
+  
+  # AS3 config
+  if [[ -n $as3_config_b64 ]]; then echo $as3_config_b64 | base64 -d > $as3_cfg; fi
+}
+
+
+# Install REST packages
+install_iapp_pkgs() {
+  for pkg in $${!iapps[*]}; do
+    pkgStatus=0
+    file=$(basename $${iapps[$pkg]})
+    if [[ ! -f $rpms_dir/$file ]]; then
+      log $${FUNCNAME[0]} "$rpms_dir/$file not present, skipping package install"
+      continue
+    fi
+    log $${FUNCNAME[0]} "cp $rpms_dir/$file /var/config/rest/downloads/$file"
+    cp $rpms_dir/$file /var/config/rest/downloads
+  
+    log $${FUNCNAME[0]} "Install REST package: $file"
+    service=$(echo $file | cut -d '-' -f 2)
+    if [[ $service =~ "declarative" ]]; then service="declarative-onboarding"; fi
+  
+    DATA=$(printf '{"operation":"INSTALL","packageFilePath":"%s"}' /var/config/rest/downloads/$file)
+    log $${FUNCNAME[0]} "curl -su '$CREDS' -X POST $iAppInstallUrl -d '$DATA'"
+    curl -su $CREDS -X POST $iAppInstallUrl -d $DATA -o $cfg_dir/$${service}_install.json
+  
+    for (( cnt=0; $cnt < 30; cnt++ )); do
+      STATUS=$(curl -sku $CREDS -w '%%{http_code}' https://localhost:$${gui_port}/mgmt/shared/$service/info -o /dev/null)
+      if (( $${STATUS:-000} == 200 )); then
+        pkgStatus=1
+        echo -e "$(date +%T) ($${FUNCNAME[0]}): $service install completed successfully"
+        break
+      else
+        echo -e "$(date +%T) ($${FUNCNAME[0]}): Status code: $STATUS package install in-progress ($file)"
+      fi
+      sleep 2
+    done
+  
+    if (( $pkgStatus != 1 )); then
+      echo -e "$(date +%T) ($${FUNCNAME[0]}): $service package install FAILED (see: $${service}_install.json)"
+    fi
+
+    # restart restnoded due to issues in VMSS scale-out operations
+    restart_service restnoded $service
+  done
+}
+
+## restart restnoded
+restart_service() {
+  limit=30
+  svc=$1
+  if [[ -n $2 ]]; then
+    uri="mgmt/shared/$2/info"
+  else
+    uri="mgmt/shared/iapp/package-management-tasks"
+  fi
+
+  log $${FUNCNAME[0]} "Restarting service: $svc"
+  tmsh restart sys service $svc
+
+  for s in $svc; do
+    log $${FUNCNAME[0]} "Checking $s status"
+    for (( c=0; c < $limit; c++ )); do
+      s_status=$(curl -sku $CREDS https://localhost:$${gui_port}/$uri -w '%%{http_code}' -o /dev/null)
+      if (( $${s_status:-000} == 200 )); then
+        log $${FUNCNAME[0]} "Service $s detected up"
+        break
+      else
+        sleep 2
+      fi
+    done
+  done
+}
+
+
+## POST DO and TS Declarations
+submit_declarative_onboarding() {
+  # update DO config before posting
+  log $${FUNCNAME[0]} "Updating hostname to $host"
+  sed -i  "s/__HOSTNAME__/$host/" $do_cfg
+  
+  # Update self-ip in DO template file
+  #boilerplate='"allowService":"default","trafficGroup":"traffic-group-local-only"'
+  boilerplate='"allowService":["tcp:22","tcp:443"],"trafficGroup":"traffic-group-local-only"'
+
+  # If single-nic deployment, just close the declaration
+  if (( $nic_count == 0 )); then
+    echo -ne "  }\n}\n" >> $do_cfg
+  else
+    for (( a=1; a < $${#addr[@]}; a++ )); do
+      log $${FUNCNAME[0]} "Adding self-ip: $${addr[$a]}"
+      ip=$(echo $${addr[$a]} | cut -d/ -f1)
+      if (( $a == 1 )); then
+        printf ',\n    "external": {"class":"VLAN","tag":4%03d,"mtu":1500,"interfaces":[{"name":"1.%d","tagged":false}]},\n' $a $a >> $do_cfg
+        printf '    "self_%s": {"class":"SelfIp","address":"%s","vlan":"external",%s}' $ip $${addr[$a]} $boilerplate >> $do_cfg
+      else
+        printf ',\n    "data%02d": {"class":"VLAN","tag":4%03d,"mtu":1500,"interfaces":[{"name":"1.%d","tagged":false}]},\n' $a $a $a >> $do_cfg
+        printf '    "self_%s": {"class":"SelfIp","address":"%s","vlan":"data%02d",%s}' $ip $${addr[$a]} $a $boilerplate >> $do_cfg
+      fi
+    done
+    echo -ne "\n  }\n}\n" >> $do_cfg
+  fi
+
+  # Submit DO Declaration
+  log $${FUNCNAME[0]} "Testing $do_cfg"
+  cat $do_cfg | jq . >/dev/null 2>&1
+  if (( $? == 0 )); then 
+    log $${FUNCNAME[0]} "DO declaration formatted correctly"
+  else
+    log $${FUNCNAME[0]} "Error in DO declaration, not loading"
+    return
+  fi
+    
+  log $${FUNCNAME[0]} "Submitting DO declaration"
+  log $${FUNCNAME[0]} "echo curl -sku $CREDS -X POST https://localhost:$${gui_port}/$doUrl -d @$do_cfg -o $cfg_dir/do_task.json"
+  curl -sku $CREDS -X POST https://localhost:$${gui_port}/$doUrl -d @$do_cfg -o $cfg_dir/do_task.json
+  cat $cfg_dir/do_task.json | jq . > $cfg_dir/do_task_out.json && rm $cfg_dir/do_task.json
+  doTaskId=$(cat $cfg_dir/do_task_out.json | jq -r '.id')
+
+    
+  # Wait for the DO task to complete
+  err404=0
+  for (( CNT=0; $CNT < 30; CNT++ )); do
+    status=$(curl -sku $CREDS https://localhost:$${gui_port}/$doTaskUrl/$doTaskId -o $cfg_dir/doTaskStatus.json -w '%%{http_code}')
+    if (( $${status:-000} == 200 || $${status:-000} == 202 )); then
+      CODE=$(cat $cfg_dir/doTaskStatus.json | jq .result.code 2>/dev/null)
+    else
+      CODE=$(cat $cfg_dir/doTaskStatus.json | jq .code 2>/dev/null)
+    fi 
+
+    if (( $${CODE:-000} == 200 )); then
+      log $${FUNCNAME[0]} "DO task successful"
+      test -f $cfg_dir/doTaskStatus.json && rm $cfg_dir/doTaskStatus.json
+      break
+    elif (( $${CODE:-000} == 202 )); then
+      echo -e "$(date +%T) ($${FUNCNAME[0]}): DO task still in-progress, code: $CODE"
+    elif (( $${CODE:-000} == 404 )); then
+      ((err404++))
+      if (( $err404 > 6 )); then
+        echo -e "$(date +%T) ($${FUNCNAME[0]}): DO task reported 404 - assuming this is transient"
+      else
+        echo -e "$(date +%T) ($${FUNCNAME[0]}): DO tasks failed, code 404 reported $err404 times"
+        break
+      fi
+    elif (( $${CODE:-000} >= 400 && $${CODE:-000} < 404 )); then
+      echo -e "$(date +%T) ($${FUNCNAME[0]}): DO task still failed, code: '$CODE', review: '$cfg_dir/doTaskStatus.json'"
+      break
+    else
+      echo -e "$(date +%T) ($${FUNCNAME[0]}): DO task status unknown code: '$CODE', review: $cfg_dir/doTaskStatus.json'"
+      break
+    fi
+    sleep 10
+  done
+}
+
+
+# Submit TS Declaration
+submit_telemetry_streaming() {
+  log $${FUNCNAME[0]} "Updating TS configuration with resource id: $resource_id"
+  sed -i  's#__resource_id__#'"$resource_id"'#' $ts_cfg
+  
+  echo -e "$(date +%T) ($${FUNCNAME[0]}): Submitting TS declaration"
+  echo curl -sku '$CREDS' -H "Content-Type: Application/json" -X POST https://localhost:$${gui_port}/$tsUrl -d @$ts_cfg -o $cfg_dir/ts_status.json
+  curl -sku $CREDS -H "Content-Type: Application/json" -X POST https://localhost:$${gui_port}/$tsUrl -d @$ts_cfg -o $cfg_dir/ts_status.json
+  echo -e "$(date +%T) ($${FUNCNAME[0]}): ===Telemetry Streaming configuration complete==="
+}
+
+
+# Only run AS3 task if AS3 has been provided
+submit_as3() {
+  jsonHeader="Content-Type: Application/json"
+  for (( CNT=0; $CNT < 30; CNT++ )); do
+    status=$(curl -sku $CREDS https://localhost:443/mgmt/shared/appsvcs/available -o /dev/null -w '%%{http_code}')
+    if (( $${status:-000} == 200 )); then
+      log $${FUNCNAME[0]} "Submitting AS3 declaration"
+      log $${FUNCNAME[0]} "curl -sku '$CREDS' -H "$jsonHeader" -X POST https://localhost:$${gui_port}/$as3Url -d @$as3_cfg"
+      curl -sku $CREDS -H "$jsonHeader" -X POST https://localhost:$${gui_port}/$as3Url -d @$as3_cfg
+      break
+    else
+      sleep 2
+    fi
+  done
+}
+
+
+# Check DO configuration status
+# set $do_status to 1 if vlans have been configured
+check_do_status() {
+  # We need to make sure the system is active and that DO config was successful before loading the LTM config.
+  log $${FUNCNAME[0]} "Waiting for bigip to become active"
+  wait_bigip_active
+  echo -e "$(date +%T) ($${FUNCNAME[0]}): Ready to receive post-onboarding configuration\n"
+
+  # Make sure the vlan is present. If not, the DO config hasn't actually finalized.
+  vlans=$(tmsh list net vlan one-line 2>/dev/null | wc -l)
+  if (( $vlans > 0 )); then
+    do_status=1
+  else
+    do_status=0
+  fi
+}
+
+# Write LTM config to file and merge it into the running configuration
+load_ltm_config() {
+  # Load the LTM configuration
+  if [[ -f $ltm_cfg ]]; then
+    log $${FUNCNAME[0]} "Updating virtual-server addresses"
+    if (( $nic_count == 1 )); then
+      ext_self_ip=$(tmsh list sys management-ip one-line | awk '{print $3}' | cut -d/ -f1)
+    fi
+
+    sed -i  "s/__VS_ADDR__/$ext_self_ip/g" $ltm_cfg
+
+    # check_do_status() will set the $do_status variable to 1 if at least one vlan is detected.
+    check_do_status
+    if [[ $do_status == 1 ]]; then
+      log $${FUNCNAME[0]} "Vlans found, system is ready for ltm configuration"
+      log $${FUNCNAME[0]} "Verifying config file $ltm_cfg"
+      log $${FUNCNAME[0]} "tmsh load sys config file $ltm_cfg merge verify >/dev/null 2>&1"
+      tmsh load sys config file $ltm_cfg merge verify >/dev/null 2>&1
+
+      if [[ $? == 0 ]]; then
+        log $${FUNCNAME[0]} "LTM config verify successful; loading LTM configuration"
+        tmsh load sys config file $ltm_cfg merge >/dev/null 2>&1
+      else
+        log $${FUNCNAME[0]} "LTM config verify encountered errors; not loading ltm configuration"
+        errmsg=$(tmsh load sys config file $ltm_cfg merge)
+        echo -e "$(date +%T) ($${FUNCNAME[0]}): Begin error: \n$errmsg"
+        echo -e "$(date +%T) ($${FUNCNAME[0]}): End of error"
+      fi
+    else
+      log $${FUNCNAME[0]} "ERROR: Vlans not found, probable DO config failure"
+      log $${FUNCNAME[0]} "System state is active but no vlans are present"
+      log $${FUNCNAME[0]} "do_status: $do_status"
+    fi
+  fi
+
+  # If the ltm config load was successful load any snatpools
+  if [[ -f $cfg_dir/snatpools.conf ]]; then
+    log $${FUNCNAME[0]} "Loading snatpools defined in $cfg_dir/snatpools.conf"
+    tmsh load sys config file $cfg_dir/snatpools.conf merge
+
+    if [[ $? == 0 ]]; then
+      log $${FUNCNAME[0]} "$cfg_dir/snatpools.conf loaded successfully"
+    else
+      log $${FUNCNAME[0]} "ERROR loading $cfg_dir/snatpools.conf"
+    fi
+  fi
+
+  # Save the configuration
+  log $${FUNCNAME[0]} "Saving configuration"
+  tmsh save sys config
+}
+
+# create snatpool(s)
+mk_snatpools() {
+  # ltm snatpool snat_10.1.5.10 { members { 10.1.5.10 }}
+  for (( a=2; a < $${#addr[@]}; a++ )); do
+    printf 'ltm snatpool snat_%s { members { %s }}\n' $${addr[$a]} >> $cfg_dir/snatpools.conf
+  done
+}
+
+# Install amazon session manager
+install_ssm() {
+  local status=1
+
+  for (( c=0; c < $loopLimit; c++ )); do
+    rpm -i $ssmURI
+
+    if (( $? == 0 )); then
+      log $${FUNCNAME[0]} "Successfully installed Amazon SSM agent"
+      status=0
+      break
+    else
+      log $${FUNCNAME[0]} "Unable to install Amazon SSM, trying again in $waitTime seconds"
+      sleep $waitTime
+    fi
+  done
+
+  if (( $status != 0 )); then
+    log $${FUNCNAME[0]} "WARNING: Unable to download Amazon SSM agent"
+  fi
+}
+
+## Disable syslog logging to console
+disable_syslog_console() {
+  # update syslog-ng to stop logging to the console
+  # NOTE: This isn't actually necessary, but console logging is really disruptive, so...
+  log $${FUNCNAME[0]} "Redirectong console log messages to /var/log/console.log"
+  sed -i -e 's/usertty(\"\*\")/file("\/var\/log\/console.log")/' /var/run/config/syslog-ng.conf
+  tmsh restart sys service syslog-ng
+}
+
+# Determine which port the UI is listening on
+get_gui_port() {
+  for (( c=0; c < $loopLimit; c++ )); do
+    gui_port=$(tmsh list sys db trust.icontrolport one-line | awk '{print $6}' | tr -d \")
+    if [[ -n $gui_port ]]; then
+      log $${FUNCNAME[0]} "Found GUI port: $gui_port"
+      break
+    else
+      sleep $waitTime
+    fi
+  done
+
+  if [[ -z $gui_port ]]; then
+    log $${FUNCNAME[0]} "WARNING: Failed to identify gui_port from trust.icontrolport DB key. Setting based on number of interfaces"
+    nics=$(tmsh show net interface | grep -cE "^1.[0-9]")
+    if (( $nics < 1 )); then gui_port=443; else gui_port=8443; fi
+  fi
+}
+
+### /Functions
+
+
+###
+### Begin Main
+### 
+
+# Exit cloud-init immediately if this is a post-phase2 boot up
+# This action is only taken on the standalone image cloud-init
+if [[ -f $cfg_dir/NO_CLOUD_INIT ]]; then
+  log $${FUNCNAME[0]} "Foune $cfg_dir/NO_CLOUD_INIT; exiting"
+  exit 0
+fi
+
+# Enable debug output
+if [[ $DEBUG > 0 ]]; then set -x; fi
+
+# wait for bigip to become ready for configuration
+wait_bigip_active
+get_gui_port
+
+# onboard and cloud configuration working directory
+mkdir -p $cfg_dir
+mkdir -p $rpms_dir
+ln -s $cfg_dir /home/$admin_user/ 2>/dev/null
+ln -s /var/log/cloud-init-output.log $cfg_dir/output.log
+
+# copy onboard script $cfg_dir for ease of review
+log main "cp $0 $cfg_dir/cloud_init_script.bash && chmod 755 $cfg_dir/cloud_init_script.bash"
+cp $0 $cfg_dir/cloud_init_script.bash && chmod 755 $cfg_dir/cloud_init_script.bash
+
+# Update $admin_user password to allow REST calls and GUI access
+log main "Updating $admin_user password"
+tmsh modify auth user $admin_user password "$admin_password" shell bash
+
+# Get metadata information
+#instance_id=$(curl -s $metadataUrl/instance-id)
+
+# Install Amazon Session Manager agent
+# This must happen before the default route is updated to use 
+# the data-plane network.
+install_ssm
+
+
+# Get Azure self-ip
+get_self_ip
+get_hostname
+
+# retrieve the bigip.conf from storage container or https location
+if [[ -n $ltm_cfg && ! -e $ltm_cfg ]]; then get_bigip_config; fi
+
+# retrieve iApp packages from storage container or https location
+get_iapp_pkgs
+
+# Install iApp pkgs 
+install_iapp_pkgs
+
+# Apply the configuration for each iApp package
+mk_iapp_json
+
+# Submit DO, TS, and AS3 declarations
+test -f $do_cfg  && { submit_declarative_onboarding; }
+test -f $ts_cfg  && { submit_telemetry_streaming; }
+test -f $as3_cfg && { submit_as3; }
+
+# disable console logging from syslog
+disable_syslog_console
+
+# merge initial bigip.conf into running configuration
+load_ltm_config
+
+
+# Verify bigip config loaded and save
+vsCount=$(tmsh list ltm virtual one-line | wc -l)
+if (( $vsCount < 1 )); then
+  tmsh load sys config $ltm_cfg
+  tmsh save sys config
+fi
+
+# all done
+exit 0
+
+
+# set vim: set syntax=sh tabstop=2 expandtab:
