@@ -15,8 +15,8 @@ locals {
 
 # BU details
 variable "tenant"           { default = "OUTPOST" }
-variable "prefix"           { default = "att_outpost" }
-variable "public_domain"    { default = "att.jessnet.net" }
+variable "prefix"           { default = "ve_outpost" }
+variable "public_domain"    { default = "ve.jessnet.net" }
 
 # AWS defaults 
 variable "owner"            { default = "c.driskill@f5.com" }
@@ -26,8 +26,8 @@ variable "avail_zone"       { default = "us-west-2a" }
 variable "aws_f5_key"       { default = "jesse-aws" }
 
 # Global vars
-variable "rg_name"          { default = "jessnet_att_outpost" }
-variable "security_group"   { default = "jessnet_att_outpost" }
+variable "rg_name"          { default = "jessnet_ve_outpost" }
+variable "security_group"   { default = "jessnet_ve_outpost" }
 # 67.160.68.207  - Jesse home
 # 204.107.19.4    - AT&T Bothell
 variable "allowed_src"      { default = ["67.160.68.207", "204.107.19.4"] }
